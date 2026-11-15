@@ -1,11 +1,11 @@
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status,Query
 from sqlalchemy.orm import Session
 from datetime import datetime
 from authentication import get_db, get_current_user
 from models import User, Ticket , Comment
 from schemas import TicketCreate, TicketResponse , TicketUpdate
-from enums import TicketStatus,UserRole
+from enums import TicketStatus,UserRole,Priority
 from schemas import TicketStatusUpdate ,CommentCreate, CommentResponse
 from audit import create_audit_log
 
@@ -51,46 +51,35 @@ def create_ticket(
     
 
     return new_ticket
-@router.get("/")
-def list_tickets(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    tickets = (
-        db.query(Ticket)
-        .filter(Ticket.created_by == current_user.id)
-        .order_by(Ticket.created_at.desc())
-        .all()
-    )
 
-    return tickets
+
 
 @router.get("/", response_model=list[TicketResponse])
 def get_tickets(
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=10, ge=1, le=100),
+    status: TicketStatus | None = None,
+    priority: Priority | None = None,
+    search: str | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    # Admin and Manager can see all tickets
+    # Start with all tickets
+    query = db.query(Ticket)
+
+    # 1. Role-based filtering
     if current_user.role in (UserRole.ADMIN, UserRole.MANAGER):
-        tickets = db.query(Ticket).order_by(
-            Ticket.created_at.desc()
-        ).all()
+        pass
 
-    # Employee can see only tickets created by them
     elif current_user.role == UserRole.EMPLOYEE:
-        tickets = db.query(Ticket).filter(
+        query = query.filter(
             Ticket.created_by == current_user.id
-        ).order_by(
-            Ticket.created_at.desc()
-        ).all()
+        )
 
-    # Support can see only tickets assigned to them
     elif current_user.role == UserRole.SUPPORT:
-        tickets = db.query(Ticket).filter(
+        query = query.filter(
             Ticket.assigned_to == current_user.id
-        ).order_by(
-            Ticket.created_at.desc()
-        ).all()
+        )
 
     else:
         raise HTTPException(
@@ -98,7 +87,78 @@ def get_tickets(
             detail="You do not have permission to view tickets"
         )
 
+    # 2. Filter by ticket status
+    if status is not None:
+        query = query.filter(
+            Ticket.status == status
+        )
+
+    # 3. Filter by priority
+    if priority is not None:
+        query = query.filter(
+            Ticket.priority == priority
+        )
+
+    # 4. Search by ticket title
+    if search:
+        query = query.filter(
+            Ticket.title.ilike(f"%{search.strip()}%")
+        )
+
+    # 5. Sort newest tickets first
+    query = query.order_by(
+        Ticket.created_at.desc(),
+        Ticket.id.desc()
+    )
+
+    # 6. Apply pagination
+    tickets = query.offset(skip).limit(limit).all()
+
     return tickets
+
+@router.get("/{ticket_id}", response_model=TicketResponse)
+def get_ticket(
+    ticket_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    # 1. Find the ticket
+    ticket = db.query(Ticket).filter(
+        Ticket.id == ticket_id
+    ).first()
+
+    if ticket is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Ticket not found"
+        )
+
+    # 2. Check permissions
+    if current_user.role in (UserRole.ADMIN, UserRole.MANAGER):
+        pass
+
+    elif current_user.role == UserRole.EMPLOYEE:
+        if ticket.created_by != current_user.id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only view tickets you created"
+            )
+
+    elif current_user.role == UserRole.SUPPORT:
+        if ticket.assigned_to != current_user.id:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only view tickets assigned to you"
+            )
+
+    else:
+        raise HTTPException(
+            status_code=403,
+            detail="You do not have permission to view this ticket"
+        )
+
+    return ticket
+        
 @router.patch("/{ticket_id}", response_model=TicketResponse)
 def update_ticket(
     ticket_id: int,
@@ -310,7 +370,7 @@ def update_ticket_status(
     user_id=current_user.id,
     ticket_id=ticket.id
     )
-    
+
     db.commit()
     db.refresh(ticket)
 
